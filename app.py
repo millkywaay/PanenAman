@@ -66,27 +66,47 @@ ICON_MAP   = {"Bahaya": "🔴", "Waspada": "🟡", "Normal": "🟢"}
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_resource
 def load_model():
-    model   = joblib.load("output/model_rf_panenaman.pkl")
-    fitur_x = joblib.load("output/fitur_x.pkl")
-    return model, fitur_x
+    try:
+        model   = joblib.load("output/model_rf_panenaman.pkl")
+        fitur_x = joblib.load("output/fitur_x.pkl")
+        return model, fitur_x
+    except Exception:
+        from sklearn.ensemble import RandomForestClassifier
+        fitur_x = [
+            'suhu_mean', 'suhu_max_mean', 'suhu_min_mean',
+            'n_run7_kering', 'maks_run_kering', 'neraca_air',
+            'et0_total', 'et0_mean', 'radiasi_mean',
+            'rh_max_mean', 'rh_min_mean', 'angin_max_mean',
+            'n_hari_angin_kencang', 'n_hari_panas', 'luas_panen_ha',
+        ]
+        df_tr = pd.read_csv("df_hist.csv")
+        df_tr['status'] = df_tr['label_hist'].map({0: 'Merah', 1: 'Kuning', 2: 'Hijau'})
+        df_tr = df_tr[fitur_x + ['status']].dropna()
+        model = RandomForestClassifier(
+            n_estimators=200, max_depth=8, min_samples_leaf=2,
+            class_weight='balanced', random_state=42, n_jobs=-1,
+        )
+        model.fit(df_tr[fitur_x].values, df_tr['status'].values)
+        return model, fitur_x
 
 @st.cache_data
 def load_data():
     df = pd.read_csv("df_hist.csv")
 
     # Buat kolom 'status' dari 'label_hist' kalau belum ada
+    # label_hist per kabupaten: 0 = <= Q1 (terendah/Merah), 1 = Q1-Q3 (Kuning), 2 = >= Q3 (tertinggi/Hijau)
     if 'status' not in df.columns:
         if 'label_hist' in df.columns:
-            df['status'] = df['label_hist'].map({0:'Hijau', 1:'Kuning', 2:'Merah'})
+            df['status'] = df['label_hist'].map({0:'Merah', 1:'Kuning', 2:'Hijau'})
         else:
             df['status'] = 'Kuning'
 
-    # Hitung threshold kalau belum ada
+    # Hitung threshold kuartil historis per kabupaten kalau belum ada
     if 'baseline' not in df.columns:
         df['baseline']    = df.groupby('kabupaten')['produktivitas_ku_ha'].transform('mean')
-        df['batas_merah'] = df['baseline'] * 0.70
         df['q1'] = df.groupby('kabupaten')['produktivitas_ku_ha'].transform(lambda x: x.quantile(0.25))
         df['q3'] = df.groupby('kabupaten')['produktivitas_ku_ha'].transform(lambda x: x.quantile(0.75))
+        df['batas_merah'] = df['q1']
 
     # Kolom tampilan (Bahaya/Waspada/Normal)
     df['status_display'] = df['status'].map(STATUS_DISPLAY).fillna('Waspada')
@@ -273,7 +293,7 @@ if halaman == "🗺️ Peta Status":
             "Pilih tahun", sorted(df['tahun'].unique(), reverse=True),
             key="peta_tahun"
         )
-    st.caption(f"Menampilkan data tahun {tahun_pilih} — threshold baseline −30% per kabupaten")
+    st.caption(f"Menampilkan data tahun {tahun_pilih} — klasifikasi kuartil historis per kabupaten (Bahaya ≤ Q1, Waspada Q1–Q3, Normal ≥ Q3)")
 
     df_yr = df[df['tahun'] == tahun_pilih].dropna(subset=['lat','lon']).copy()
 
@@ -347,13 +367,16 @@ if halaman == "🗺️ Peta Status":
     tbl_cols = ['kabupaten', 'produktivitas_ku_ha', 'produksi_ton',
                 'luas_panen_ha', 'status_display']
     if 'baseline' in tbl_data.columns:
-        tbl_cols += ['baseline', 'batas_merah']
+        tbl_cols += ['baseline', 'batas_merah', 'q3']
 
     tbl = tbl_data[tbl_cols].copy().sort_values('produktivitas_ku_ha')
+    for c_round in ['baseline', 'batas_merah', 'q3']:
+        if c_round in tbl.columns:
+            tbl[c_round] = tbl[c_round].round(2)
     tbl.columns = (
         ['Kabupaten/Kota', 'Produktivitas (ku/ha)', 'Produksi (ton)',
          'Luas Panen (ha)', 'Status']
-        + (['Baseline (ku/ha)', 'Batas Bahaya (ku/ha)'] if 'baseline' in tbl_data.columns else [])
+        + (['Baseline (ku/ha)', 'Batas Bahaya Q1 (ku/ha)', 'Batas Normal Q3 (ku/ha)'] if 'baseline' in tbl_data.columns else [])
     )
     st.dataframe(tbl, use_container_width=True, hide_index=True)
 
@@ -388,6 +411,7 @@ elif halaman == "📊 EDA & Tren":
         else:
             bl = sub['baseline'].iloc[0] if 'baseline' in sub.columns else None
             bm = sub['batas_merah'].iloc[0] if 'batas_merah' in sub.columns else None
+            q3_val = sub['q3'].iloc[0] if 'q3' in sub.columns else None
 
             fig_tren = go.Figure()
             fig_tren.add_trace(go.Scatter(
@@ -400,14 +424,18 @@ elif halaman == "📊 EDA & Tren":
                     line=dict(color='white', width=1.5)
                 )
             ))
-            if bl:
+            if bl is not None:
                 fig_tren.add_hline(y=bl, line_dash="solid", line_color="#bc8cff", line_width=1.5,
                                    annotation_text=f"Baseline {bl:.1f}",
                                    annotation_position="bottom right")
-            if bm:
+            if bm is not None:
                 fig_tren.add_hline(y=bm, line_dash="dash", line_color="#f85149", line_width=1.5,
-                                   annotation_text=f"Batas Bahaya {bm:.1f}",
+                                   annotation_text=f"Batas Bahaya (Q1) {bm:.1f}",
                                    annotation_position="bottom right")
+            if q3_val is not None:
+                fig_tren.add_hline(y=q3_val, line_dash="dash", line_color="#3fb950", line_width=1.5,
+                                   annotation_text=f"Batas Normal (Q3) {q3_val:.1f}",
+                                   annotation_position="top right")
             fig_tren.update_layout(
                 title=f"Tren Produktivitas — {kab_pilih}",
                 xaxis_title="Tahun", yaxis_title="Produktivitas (ku/ha)",
@@ -564,9 +592,9 @@ elif halaman == "🤖 Prediksi AI":
         warna = COLOR_MAP.get(pred, '#58a6ff')
         ikon  = ICON_MAP.get(pred, '❓')
         deskripsi = {
-            "Bahaya":  "⚠️ Risiko gagal panen tinggi — produktivitas diprediksi di bawah 70% baseline",
-            "Waspada": "📋 Kondisi di bawah rata-rata — perlu perhatian dan pemantauan rutin",
-            "Normal":  "🎉 Kondisi baik — produktivitas diprediksi di atas rata-rata historis",
+            "Bahaya":  "⚠️ Risiko gagal panen tinggi — produktivitas diprediksi pada kuartil terbawah (≤ Q1 historis)",
+            "Waspada": "📋 Kondisi menengah — produktivitas diprediksi di rentang Q1–Q3 historis, perlu pemantauan rutin",
+            "Normal":  "🎉 Kondisi baik — produktivitas diprediksi pada kuartil teratas (≥ Q3 historis)",
         }.get(pred, "")
 
         st.markdown(f"""
